@@ -1,179 +1,241 @@
-import re
 import math
-from fastapi import FastAPI
+import re
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
-from fastapi.middleware.cors import CORSMiddleware
-from typing import Dict, Any, List
+from pydantic import BaseModel
 
 app = FastAPI(title="College Essay AI Inspector")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# AI clichés common in college essays
-AI_CLICHES = [
-    r"\bin conclusion\b", r"\bfurthermore\b", r"\bmoreover\b", r"\btestament to\b",
-    r"\bdelve into\b", r"\bintricate web\b", r"\bvibrant tapestry\b", r"\bseamlessly\b",
-    r"\bfostering a\b", r"\bparamount importance\b", r"\bshaping my\b", r"\bleveraging\b",
-    r"\bmultifaceted\b", r"\bhumble abode\b", r"\brich history\b",
-    r"\bgrowing up\b", r"\bas i prepare for college\b", r"\bcarried with me\b",
-    r"\bmeaningful opportunities\b", r"\bclose-knit\b"
+# --- EXPANDED AI PATTERN DICTIONARY ---
+AI_PATTERNS = [
+    (r"\bin conclusion\b", "Overused AI concluding phrase"),
+    (r"\bfurthermore\b", "Formal transition common in AI output"),
+    (r"\bmoreover\b", "Formal transition common in AI output"),
+    (r"\btestament to\b", "Cliché AI evaluation metric"),
+    (r"\bdelve into\b", "Classic ChatGPT vocabulary trope"),
+    (r"\bintricate web\b", "Over-embellished AI metaphor"),
+    (r"\bvibrant tapestry\b", "Classic ChatGPT sensory trope"),
+    (r"\bseamlessly\b", "Overused AI adverb"),
+    (r"\bfostering a\b", "Generic AI action phrase"),
+    (r"\bparamount importance\b", "Unnecessarily formal AI phrasing"),
+    (r"\bshaping my\b", "Generic admissions essay trope"),
+    (r"\bleveraging\b", "Corporate/AI jargon"),
+    (r"\bmultifaceted\b", "Generic AI descriptor"),
+    (r"\bgrowing up\b", "Common formulaic narrative setup"),
+    (r"\bas i prepare for college\b", "Formulaic essay transition"),
+    (r"\bmeaningful opportunities\b", "Vague AI abstraction"),
+    (r"\bclose-knit\b", "Overused descriptive cliché"),
+    (r"\bcarried with me\b", "Generic essay resolution phrase"),
 ]
 
-def custom_sentence_tokenize(text: str) -> List[str]:
-    """Splits text into sentences using standard python regex (no NLTK needed)."""
-    sentences = re.split(r'(?<=[.!?])\s+', text)
-    return [s.strip() for s in sentences if s.strip()]
+class EssayRequest(BaseModel):
+    text: str
 
-def custom_word_tokenize(text: str) -> List[str]:
-    """Extracts words using regex."""
-    return re.findall(r'\b\w+\b', text)
+def calculate_burstiness(sentences):
+    if len(sentences) <= 1:
+        return 0.0
+    lengths = [len(s.split()) for s in sentences if s.strip()]
+    if not lengths:
+        return 0.0
+    mean = sum(lengths) / len(lengths)
+    variance = sum((x - mean) ** 2 for x in lengths) / len(lengths)
+    return round(math.sqrt(variance), 2)
 
-def analyze_sentence(sentence: str, avg_doc_len: float) -> Dict[str, Any]:
-    words = custom_word_tokenize(sentence)
-    word_count = len(words)
+def calculate_ttr(words):
+    if not words:
+        return 0.0
+    unique_words = set(w.lower() for w in words if w.isalnum())
+    return round(len(unique_words) / len(words), 2)
+
+@app.post("/api/analyze")
+def analyze_essay(req: EssayRequest):
+    text = req.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Essay text cannot be empty.")
+
+    # Split into sentences using regular expression
+    raw_sentences = [s.strip() for s in re.split(r'(?<=[.!?])\s+', text) if s.strip()]
+    words = re.findall(r'\b\w+\b', text)
     
-    if word_count == 0:
-        return {"text": sentence, "score": 0, "reasons": []}
+    total_words = len(words)
+    total_sentences = len(raw_sentences)
+    avg_sentence_len = round(total_words / total_sentences, 1) if total_sentences > 0 else 0
     
-    reasons = []
-    score = 0.0
+    burstiness = calculate_burstiness(raw_sentences)
+    ttr = calculate_ttr(words)
+    
+    # Sentence-level evidence scoring
+    analyzed_sentences = []
+    flagged_count = 0
+    
+    for sent in raw_sentences:
+        sent_words = len(sent.split())
+        reasons = []
+        
+        # Check against regex clichés
+        for pattern, label in AI_PATTERNS:
+            if re.search(pattern, sent, re.IGNORECASE):
+                reasons.append(label)
+        
+        # Check for sentence length monotony (stiff length)
+        if 14 <= sent_words <= 22 and burstiness < 4.5:
+            reasons.append(f"Monotonous AI length ({sent_words} words)")
+            
+        is_flagged = len(reasons) > 0
+        if is_flagged:
+            flagged_count += 1
+            
+        analyzed_sentences.append({
+            "text": sent,
+            "flagged": is_flagged,
+            "reasons": reasons,
+            "word_count": sent_words
+        })
+        
+    # Calculate Overall Risk Score
+    risk_score = 0
+    if burstiness < 4.5: risk_score += 40
+    elif burstiness < 6.0: risk_score += 20
+    
+    flag_ratio = (flagged_count / total_sentences) if total_sentences > 0 else 0
+    risk_score += int(flag_ratio * 40)
+    
+    if ttr < 0.45: risk_score += 20
+    
+    if risk_score >= 60:
+        risk_label = "HIGH RISK (AI Likely)"
+        risk_color = "#ef4444"
+    elif risk_score >= 35:
+        risk_label = "MEDIUM RISK (Mixed Evidence)"
+        risk_color = "#f59e0b"
+    else:
+        risk_label = "LOW RISK (Likely Human)"
+        risk_color = "#10b981"
 
-    # Metric 1: Uniformity in sentence length
-    len_diff = abs(word_count - avg_doc_len)
-    if len_diff < 3 and word_count > 10:
-        score += 0.35
-        reasons.append(f"Uniform length ({word_count} words vs doc avg {avg_doc_len:.1f}). Machine prose lacks length variance.")
-
-    # Metric 2: AI Clichés
-    matched_cliches = [pattern.replace(r"\b", "") for pattern in AI_CLICHES if re.search(pattern, sentence, re.IGNORECASE)]
-    if matched_cliches:
-        score += 0.45 * len(matched_cliches)
-        reasons.append(f"Contains overused AI transition phrase(s): {', '.join(matched_cliches)}")
-
-    # Metric 3: Type-Token Ratio
-    unique_words = len(set(w.lower() for w in words))
-    ttr = unique_words / max(word_count, 1)
-    if ttr < 0.65 and word_count > 12:
-        score += 0.25
-        reasons.append(f"Repetitive vocabulary (Type-Token Ratio: {ttr:.2f})")
-
-    final_score = round(min(score, 1.0), 2)
     return {
-        "text": sentence,
-        "score": final_score,
-        "flagged": final_score >= 0.4,
-        "reasons": reasons
+        "metrics": {
+            "total_words": total_words,
+            "total_sentences": total_sentences,
+            "avg_sentence_len": avg_sentence_len,
+            "burstiness": burstiness,
+            "vocabulary_richness": ttr,
+            "flagged_sentences": flagged_count,
+            "risk_label": risk_label,
+            "risk_color": risk_color,
+            "risk_score": min(risk_score, 100)
+        },
+        "sentences": analyzed_sentences
     }
 
-def analyze_essay(text: str) -> Dict[str, Any]:
-    sentences = custom_sentence_tokenize(text)
-    if not sentences:
-        return {"error": "No text provided"}
+@app.get("/", response_class=HTMLResponse)
+def get_dashboard():
+    return """
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>College Essay AI Inspector</title>
+        <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+        <style>
+            body { background-color: #0f172a; color: #f8fafc; font-family: sans-serif; }
+            .card { background-color: #1e293b; border: 1px solid #334155; }
+            .flagged-sentence { background-color: rgba(234, 179, 8, 0.2); border-left: 4px solid #eab308; }
+            .clean-sentence { background-color: rgba(30, 41, 59, 0.5); border-left: 4px solid #475569; }
+        </style>
+    </head>
+    <body class="p-6">
+        <div class="max-w-6xl mx-auto">
+            <header class="mb-8 border-b border-gray-700 pb-4 flex justify-between items-center">
+                <div>
+                    <h1 class="text-3xl font-bold text-blue-400">🔍 College Essay AI Inspector</h1>
+                    <p class="text-gray-400 text-sm mt-1">Heuristic & Statistical Evidence Engine (Non-LLM Wrapper)</p>
+                </div>
+                <div id="risk-badge" class="px-4 py-2 rounded-lg font-bold text-sm hidden"></div>
+            </header>
 
-    sentence_lengths = [len(custom_word_tokenize(s)) for s in sentences]
-    avg_len = sum(sentence_lengths) / len(sentence_lengths) if sentence_lengths else 0
-    
-    variance = sum((x - avg_len) ** 2 for x in sentence_lengths) / max(len(sentence_lengths), 1)
-    std_dev = math.sqrt(variance)
-
-    analyzed_sentences = [analyze_sentence(s, avg_len) for s in sentences]
-    flagged_count = sum(1 for s in analyzed_sentences if s["flagged"])
-
-    return {
-        "sentences": analyzed_sentences,
-        "total_sentences": len(sentences),
-        "flagged_sentences": flagged_count,
-        "burstiness_score": round(std_dev, 2),
-        "burstiness_verdict": "Low (Typical of AI)" if std_dev < 5.0 else "High (Typical of Human writing)"
-    }
-
-HTML_TEMPLATE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <title>College Essay AI Inspector</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-</head>
-<body class="bg-slate-900 text-slate-100 min-h-screen p-8 font-sans">
-    <div class="max-w-6xl mx-auto">
-        <header class="mb-8 border-b border-slate-700 pb-4">
-            <h1 class="text-3xl font-bold text-indigo-400">🔍 College Essay AI Inspector</h1>
-            <p class="text-slate-400 text-sm mt-1">Heuristic & Statistical Evidence Engine (Non-LLM Wrapper)</p>
-        </header>
-
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
-            <div class="flex flex-col">
-                <label class="font-semibold text-slate-200 mb-2">Paste Essay Below:</label>
-                <textarea id="essayInput" rows="16" class="w-full bg-slate-800 border border-slate-700 rounded-lg p-4 text-slate-200 focus:outline-none focus:border-indigo-500 font-mono text-sm resize-none" placeholder="Paste an admissions essay here..."></textarea>
-                <button onclick="inspectEssay()" class="mt-4 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-3 px-6 rounded-lg transition-colors">
-                    Analyze Sentence Evidence
-                </button>
-            </div>
-
-            <div class="bg-slate-800 border border-slate-700 rounded-lg p-6 flex flex-col">
-                <h2 class="text-xl font-semibold mb-4 text-indigo-300">Sentence Analysis & Evidence</h2>
-                
-                <div id="statsSummary" class="grid grid-cols-2 gap-4 mb-4 hidden">
-                    <div class="bg-slate-900 p-3 rounded border border-slate-700 text-xs">
-                        <span class="text-slate-400 block">Burstiness (Length SD)</span>
-                        <span id="burstinessVal" class="text-lg font-bold"></span>
-                    </div>
-                    <div class="bg-slate-900 p-3 rounded border border-slate-700 text-xs">
-                        <span class="text-slate-400 block">Flagged Sentences</span>
-                        <span id="flaggedVal" class="text-lg font-bold text-amber-400"></span>
-                    </div>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <!-- Left Pane: Input -->
+                <div class="card p-6 rounded-xl shadow-lg flex flex-col">
+                    <label class="block text-sm font-medium mb-2 text-gray-300">Paste Essay Text Below:</label>
+                    <textarea id="essayInput" class="w-full flex-grow p-4 bg-gray-900 border border-gray-700 rounded-lg text-gray-200 focus:outline-none focus:border-blue-500 h-96" placeholder="Paste essay here..."></textarea>
+                    <button onclick="analyzeText()" class="mt-4 w-full bg-blue-600 hover:bg-blue-500 text-white font-semibold py-3 px-6 rounded-lg transition duration-200 shadow-md">
+                        Analyze Essay Evidence
+                    </button>
                 </div>
 
-                <div id="outputArea" class="prose text-slate-300 leading-relaxed overflow-y-auto max-h-[420px] p-4 bg-slate-900 rounded border border-slate-700 text-sm">
-                    <p class="text-slate-500 italic">Paste an essay and click analyze to see sentence-level breakdown.</p>
+                <!-- Right Pane: Analysis -->
+                <div class="card p-6 rounded-xl shadow-lg">
+                    <h2 class="text-xl font-semibold mb-4 text-blue-400">Statistical & Sentence Breakdown</h2>
+                    
+                    <!-- Metrics Cards -->
+                    <div id="metricsGrid" class="grid grid-cols-3 gap-3 mb-6 hidden">
+                        <div class="bg-gray-800 p-3 rounded-lg border border-gray-700 text-center">
+                            <span class="text-xs text-gray-400 block">Burstiness (SD)</span>
+                            <span id="metricBurstiness" class="text-lg font-bold text-yellow-400">-</span>
+                        </div>
+                        <div class="bg-gray-800 p-3 rounded-lg border border-gray-700 text-center">
+                            <span class="text-xs text-gray-400 block">Vocab Richness</span>
+                            <span id="metricTTR" class="text-lg font-bold text-green-400">-</span>
+                        </div>
+                        <div class="bg-gray-800 p-3 rounded-lg border border-gray-700 text-center">
+                            <span class="text-xs text-gray-400 block">Flagged Sentences</span>
+                            <span id="metricFlagged" class="text-lg font-bold text-red-400">-</span>
+                        </div>
+                    </div>
+
+                    <!-- Sentence Results -->
+                    <div id="resultsPane" class="space-y-3 max-h-96 overflow-y-auto pr-2 text-gray-300 text-sm">
+                        <p class="text-gray-500 italic">Paste an essay and click analyze to view evidence.</p>
+                    </div>
                 </div>
             </div>
         </div>
-    </div>
 
-    <script>
-        async function inspectEssay() {
-            const text = document.getElementById('essayInput').value;
-            if (!text.trim()) return;
+        <script>
+            async function analyzeText() {
+                const text = document.getElementById('essayInput').value;
+                if(!text.trim()) return alert('Please enter text to analyze.');
 
-            const res = await fetch('/api/analyze', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ text })
-            });
-            const data = await res.json();
+                const response = await fetch('/api/analyze', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({text})
+                });
 
-            document.getElementById('statsSummary').classList.remove('hidden');
-            document.getElementById('burstinessVal').innerText = `${data.burstiness_score} (${data.burstiness_verdict})`;
-            document.getElementById('flaggedVal').innerText = `${data.flagged_sentences} / ${data.total_sentences}`;
+                const data = await response.json();
+                const m = data.metrics;
 
-            let html = '';
-            data.sentences.forEach(s => {
-                if (s.flagged) {
-                    const reasons = s.reasons.map(r => `• ${r}`).join('\\n');
-                    html += `<mark class="bg-amber-500/30 text-amber-200 border-b-2 border-amber-500 cursor-pointer p-1 rounded my-1 inline-block" title="${reasons}" onclick="alert('Evidence Breakdown:\\n\\n${reasons}')">${s.text}</mark> `;
-                } else {
-                    html += `<span>${s.text}</span> `;
-                }
-            });
+                // Update Risk Badge
+                const badge = document.getElementById('risk-badge');
+                badge.style.backgroundColor = m.risk_color;
+                badge.innerText = `${m.risk_label} (${m.risk_score}%)`;
+                badge.classList.remove('hidden');
 
-            document.getElementById('outputArea').innerHTML = html;
-        }
-    </script>
-</body>
-</html>
-"""
+                // Update Metrics
+                document.getElementById('metricBurstiness').innerText = m.burstiness;
+                document.getElementById('metricTTR').innerText = m.vocabulary_richness;
+                document.getElementById('metricFlagged').innerText = `${m.flagged_sentences}/${m.total_sentences}`;
+                document.getElementById('metricsGrid').classList.remove('hidden');
 
-@app.get("/", response_class=HTMLResponse)
-def index():
-    return HTML_TEMPLATE
+                // Update Sentences
+                const container = document.getElementById('resultsPane');
+                container.innerHTML = '';
 
-@app.post("/api/analyze")
-async def analyze(payload: dict):
-    return analyze_essay(payload.get("text", ""))
+                data.sentences.forEach(s => {
+                    const div = document.createElement('div');
+                    div.className = `p-3 rounded-lg ${s.flagged ? 'flagged-sentence' : 'clean-sentence'}`;
+                    
+                    let reasonsHTML = '';
+                    if(s.reasons.length > 0) {
+                        reasonsHTML = s.reasons.map(r => `<span class="inline-block bg-yellow-600 text-white text-xs px-2 py-0.5 rounded mt-2 mr-1">${r}</span>`).join('');
+                    }
+
+                    div.innerHTML = `<p class="leading-relaxed">${s.text}</p>${reasonsHTML}`;
+                    container.appendChild(div);
+                });
+            }
+        </script>
+    </body>
+    </html>
+    """
